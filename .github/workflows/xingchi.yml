@@ -64,7 +64,7 @@ jobs:
           python xingchi_daily.py --no-notify | tee xingchi-report.jsonl
       - name: Upload report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: xingchi-report
           path: xingchi-report.jsonl
