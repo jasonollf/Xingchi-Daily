@@ -1,0 +1,237 @@
+name: Xingchi Refresh Probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 防止这个刷新测试被同时启动两次。
+concurrency:
+  group: xingchi-refresh-probe
+  cancel-in-progress: false
+
+jobs:
+  refresh-and-query:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Refresh, save session, and query only
+        env:
+          XINGCHI_SESSION: ${{ secrets.XINGCHI_SESSION }}
+          GH_TOKEN: ${{ secrets.SESSION_UPDATE_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from urllib.error import HTTPError, URLError
+          from urllib.request import (
+              HTTPRedirectHandler,
+              Request,
+              build_opener,
+          )
+
+          BASE = "https://api.xingchiapi.com/api/v1"
+
+
+          class ProbeError(Exception):
+              pass
+
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          opener = build_opener(NoRedirect)
+
+
+          def call_api(method, path, *, payload=None, token=""):
+              headers = {
+                  "Accept": "application/json",
+                  "User-Agent": "Xingchi-Refresh-Probe/1.0",
+              }
+              body = None
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(payload).encode("utf-8")
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+
+              request = Request(
+                  BASE + path,
+                  data=body,
+                  headers=headers,
+                  method=method,
+              )
+
+              try:
+                  with opener.open(request, timeout=25) as response:
+                      status = response.status
+                      response_headers = response.headers
+                      raw = response.read(1_000_001)
+              except HTTPError as error:
+                  # 不输出错误响应正文或请求凭据。
+                  raise ProbeError(
+                      f"{method} {path} 被拒绝：HTTP {error.code}。"
+                  ) from None
+              except (URLError, TimeoutError, OSError):
+                  raise ProbeError(
+                      f"{method} {path} 网络失败；结果可能不确定，"
+                      "本脚本不会自动重试。"
+                  ) from None
+
+              if response_headers.get("cf-mitigated", "").lower() == "challenge":
+                  raise ProbeError("遇到 Cloudflare 验证，停止测试。")
+              if len(raw) > 1_000_000:
+                  raise ProbeError("响应过大，停止解析。")
+
+              try:
+                  result = json.loads(raw.decode("utf-8"))
+              except (ValueError, UnicodeError):
+                  raise ProbeError(
+                      f"{method} {path} 未返回有效 JSON。"
+                  ) from None
+
+              if (
+                  not 200 <= status < 300
+                  or not isinstance(result, dict)
+                  or result.get("code") != 0
+                  or not isinstance(result.get("data"), dict)
+              ):
+                  raise ProbeError(
+                      f"{method} {path} 返回业务失败或不符合预期的结构；"
+                      "未输出响应正文。"
+                  )
+
+              return result["data"]
+
+
+          def mask(value):
+              # 新生成的凭据需要主动加入 GitHub 日志遮蔽。
+              escaped = (
+                  value.replace("%", "%25")
+                  .replace("\r", "%0D")
+                  .replace("\n", "%0A")
+              )
+              print("::add-mask::" + escaped, flush=True)
+
+
+          def main():
+              raw = os.environ.get("XINGCHI_SESSION", "")
+              if not raw:
+                  raise ProbeError("未配置 XINGCHI_SESSION。")
+              if not os.environ.get("GH_TOKEN"):
+                  raise ProbeError("未配置 SESSION_UPDATE_TOKEN。")
+
+              try:
+                  session = json.loads(raw)
+              except ValueError:
+                  raise ProbeError("XINGCHI_SESSION 不是有效 JSON。") from None
+
+              if not isinstance(session, dict):
+                  raise ProbeError("XINGCHI_SESSION 必须是 JSON 对象。")
+
+              refresh = session.get("refresh_token")
+              if not isinstance(refresh, str) or not refresh.strip():
+                  raise ProbeError("XINGCHI_SESSION 缺少 refresh_token。")
+
+              print("1/3：调用星驰会话刷新接口……", flush=True)
+              data = call_api(
+                  "POST",
+                  "/auth/refresh",
+                  payload={"refresh_token": refresh},
+              )
+
+              access = data.get("access_token")
+              new_refresh = data.get("refresh_token")
+              if not all(
+                  isinstance(value, str) and value.strip()
+                  for value in (access, new_refresh)
+              ):
+                  raise ProbeError(
+                      "刷新响应没有完整的新凭据；停止，未保存不完整会话。"
+                  )
+
+              mask(access)
+              mask(new_refresh)
+
+              updated = json.dumps(
+                  {
+                      "access_token": access,
+                      "refresh_token": new_refresh,
+                  },
+                  separators=(",", ":"),
+              )
+
+              print("2/3：保存新会话到仓库 Secret……", flush=True)
+              try:
+                  saved = subprocess.run(
+                      [
+                          "gh", "secret", "set", "XINGCHI_SESSION",
+                          "--repo", os.environ["REPOSITORY"],
+                      ],
+                      input=updated,
+                      text=True,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      timeout=45,
+                      check=False,
+                  )
+              except (OSError, subprocess.TimeoutExpired):
+                  raise ProbeError(
+                      "新会话保存失败或结果不确定。"
+                      "刷新可能已轮换凭据，请重新登录并重新配置会话。"
+                  ) from None
+
+              if saved.returncode != 0:
+                  raise ProbeError(
+                      "新会话未能保存。检查 PAT 的仓库范围、Secrets 写权限"
+                      "及有效期；随后重新登录并重新配置会话。"
+                  )
+
+              print("新会话已保存。", flush=True)
+              print("3/3：使用新访问令牌只读查询签到状态……", flush=True)
+              state = call_api(
+                  "GET",
+                  "/user/checkin",
+                  token=access,
+              )
+
+              claimed = state.get("claimed_today")
+              if not isinstance(claimed, bool):
+                  raise ProbeError(
+                      "会话已保存，但查询响应缺少 claimed_today 布尔字段。"
+                  )
+
+              print("刷新会话：成功")
+              print("保存仓库 Secret：成功")
+              print("签到状态查询：成功")
+              print("今日已签到：" + ("是" if claimed else "否"))
+              print("签到提交：未执行")
+
+
+          try:
+              main()
+          except ProbeError as error:
+              print("测试失败：" + str(error), file=sys.stderr)
+              sys.exit(1)
+          except Exception:
+              # 不打印包含潜在凭据的异常堆栈。
+              print(
+                  "测试失败：发生未预期异常，详细内容已隐藏。"
+                  "若已发送刷新请求，请检查会话是否需要重新配置。",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
