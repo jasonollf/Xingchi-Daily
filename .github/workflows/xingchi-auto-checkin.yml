@@ -1,0 +1,281 @@
+name: Xingchi Auto Check-in
+
+on:
+  workflow_dispatch:
+  # 两次手动验证通过后，取消下面两行的注释以启用定时。
+  # schedule:
+  #   - cron: "17 23 * * *"
+
+permissions:
+  contents: read
+  actions: read
+
+# 所有使用同一份星驰会话的工作流都必须使用同一个并发组。
+concurrency:
+  group: xingchi-session
+  cancel-in-progress: false
+
+jobs:
+  refresh-and-checkin:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Reject reused runs and read creation time
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_RUN_ATTEMPT" != "1" ]; then
+            printf '%s\n' '请使用 Run workflow 新建运行，不要使用 Re-run jobs 重跑旧记录。'
+            exit 1
+          fi
+          created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          printf 'RUN_CREATED_AT=%s\n' "$created_at" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Refresh, save session, and check in
+        env:
+          XINGCHI_SESSION: ${{ secrets.XINGCHI_SESSION }}
+          GH_TOKEN: ${{ secrets.SESSION_UPDATE_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          from datetime import datetime
+          from urllib.error import HTTPError, URLError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          BASE = "https://api.xingchiapi.com/api/v1"
+          CHECKIN = "/user/checkin"
+
+
+          class CheckinError(Exception):
+              pass
+
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+
+          opener = build_opener(NoRedirect)
+
+
+          def call_api(method, path, *, payload=None, token="", require_data=True):
+              headers = {
+                  "Accept": "application/json",
+                  "User-Agent": "Xingchi-Refresh-Probe/1.0",
+              }
+              body = None
+              if payload is not None:
+                  headers["Content-Type"] = "application/json"
+                  body = json.dumps(payload).encode("utf-8")
+              if token:
+                  headers["Authorization"] = "Bearer " + token
+              request = Request(
+                  BASE + path, data=body, headers=headers, method=method
+              )
+              try:
+                  with opener.open(request, timeout=25) as response:
+                      status = response.status
+                      response_headers = response.headers
+                      raw = response.read(1_000_001)
+              except HTTPError as error:
+                  raise CheckinError(
+                      f"{method} {path} 被拒绝：HTTP {error.code}。"
+                  ) from None
+              except (URLError, TimeoutError, OSError):
+                  raise CheckinError(
+                      f"{method} {path} 网络失败；结果可能不确定，不自动重发。"
+                  ) from None
+
+              if response_headers.get("cf-mitigated", "").lower() == "challenge":
+                  raise CheckinError("遇到 Cloudflare 验证，未输出响应正文。")
+              if len(raw) > 1_000_000:
+                  raise CheckinError("响应过大，停止解析。")
+              try:
+                  result = json.loads(raw.decode("utf-8"))
+              except (ValueError, UnicodeError):
+                  raise CheckinError("接口没有返回有效 JSON。") from None
+              if (
+                  not 200 <= status < 300
+                  or not isinstance(result, dict)
+                  or result.get("code") != 0
+              ):
+                  raise CheckinError("接口返回业务失败或非预期结构；已隐藏正文。")
+              data = result.get("data")
+              if require_data and not isinstance(data, dict):
+                  raise CheckinError("接口 data 不是预期对象；已隐藏正文。")
+              return data
+
+
+          def mask(value):
+              escaped = (
+                  value.replace("%", "%25")
+                  .replace("\r", "%0D")
+                  .replace("\n", "%0A")
+              )
+              print("::add-mask::" + escaped, flush=True)
+
+
+          def gh_command(arguments, *, value=None):
+              try:
+                  return subprocess.run(
+                      ["gh", *arguments],
+                      input=value,
+                      text=True,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      timeout=40,
+                      check=False,
+                  )
+              except (OSError, subprocess.TimeoutExpired):
+                  raise CheckinError("GitHub 操作失败或超时，未输出敏感信息。") from None
+
+
+          def preflight():
+              repository = os.environ["REPOSITORY"]
+              checked = gh_command([
+                  "api", f"repos/{repository}/actions/secrets/XINGCHI_SESSION",
+                  "--jq", ".updated_at",
+              ])
+              if checked.returncode != 0:
+                  raise CheckinError(
+                      "无法读取 Secret 元数据。检查 SESSION_UPDATE_TOKEN 的"
+                      "有效期、仓库范围和 Secrets 权限；本次尚未刷新会话。"
+                  )
+              try:
+                  updated = datetime.fromisoformat(
+                      checked.stdout.strip().replace("Z", "+00:00")
+                  )
+                  created = datetime.fromisoformat(
+                      os.environ["RUN_CREATED_AT"].replace("Z", "+00:00")
+                  )
+                  stale = updated >= created
+              except (ValueError, TypeError, KeyError):
+                  raise CheckinError("无法核对会话更新时间，安全停止，未刷新。") from None
+              if stale:
+                  raise CheckinError(
+                      "本次任务排队后会话已更新，可能持有旧 Secret。"
+                      "请等其他任务结束，再用 Run workflow 新建运行。"
+                  )
+
+
+          def get_state(token):
+              state = call_api("GET", CHECKIN, token=token)
+              if (
+                  not isinstance(state.get("enabled"), bool)
+                  or not isinstance(state.get("claimed_today"), bool)
+              ):
+                  raise CheckinError("签到状态缺少 enabled 或 claimed_today 布尔字段。")
+              return state
+
+
+          def main():
+              if not os.environ.get("GH_TOKEN"):
+                  raise CheckinError("缺少 SESSION_UPDATE_TOKEN。")
+              try:
+                  session = json.loads(os.environ.get("XINGCHI_SESSION", ""))
+              except ValueError:
+                  raise CheckinError("XINGCHI_SESSION 缺失或不是有效 JSON。") from None
+              if not isinstance(session, dict):
+                  raise CheckinError("XINGCHI_SESSION 必须是 JSON 对象。")
+              refresh = session.get("refresh_token")
+              if not isinstance(refresh, str) or not refresh.strip():
+                  raise CheckinError("XINGCHI_SESSION 缺少有效 refresh_token。")
+
+              preflight()
+              print("1/4：刷新星驰会话……", flush=True)
+              data = call_api(
+                  "POST", "/auth/refresh", payload={"refresh_token": refresh}
+              )
+              access = data.get("access_token")
+              new_refresh = data.get("refresh_token")
+              if not all(
+                  isinstance(value, str) and value.strip()
+                  for value in (access, new_refresh)
+              ):
+                  raise CheckinError("刷新响应没有完整的新凭据，停止。")
+              mask(access)
+              mask(new_refresh)
+              updated = json.dumps({
+                  "access_token": access,
+                  "refresh_token": new_refresh,
+              }, separators=(",", ":"))
+
+              print("2/4：先保存新会话……", flush=True)
+              try:
+                  saved = gh_command([
+                      "secret", "set", "XINGCHI_SESSION",
+                      "--repo", os.environ["REPOSITORY"],
+                  ], value=updated)
+              except CheckinError:
+                  raise CheckinError(
+                      "新会话保存结果不确定，未签到。刷新令牌可能已轮换；"
+                      "修复 GitHub 权限后，可能需要重新登录配置会话。"
+                  ) from None
+              if saved.returncode != 0:
+                  raise CheckinError(
+                      "新会话保存失败，未签到。检查 PAT 后重新配置会话。"
+                  )
+              print("新会话已保存到 XINGCHI_SESSION。", flush=True)
+
+              print("3/4：查询今日签到状态……", flush=True)
+              state = get_state(access)
+              if not state["enabled"]:
+                  print("结果：INACTIVE；活动未开启，未提交签到。")
+                  return
+              if state["claimed_today"]:
+                  print("结果：ALREADY；今天已签到，未重复提交。")
+                  return
+
+              print("4/4：今天未签到，提交一次并回查……", flush=True)
+              try:
+                  # 不带请求体。无论 POST 是否报错，都不重发，只查询结果。
+                  call_api("POST", CHECKIN, token=access, require_data=False)
+              except CheckinError as error:
+                  print("提交响应未确认：" + str(error), flush=True)
+                  print("不会重发；接下来仅回查状态。", flush=True)
+
+              # 只重试 GET 查询，不重试领取 POST。
+              for attempt in range(3):
+                  time.sleep(2)
+                  try:
+                      after = get_state(access)
+                  except CheckinError:
+                      print(f"回查 {attempt + 1}/3：暂未取得有效状态。", flush=True)
+                      continue
+                  if after["claimed_today"]:
+                      print("结果：CLAIMED；提交后回查确认今天已签到。")
+                      return
+                  print(f"回查 {attempt + 1}/3：服务端仍显示未签到。", flush=True)
+              raise CheckinError(
+                  "UNCONFIRMED：未能确认签到成功；本次最多提交了一次。"
+                  "会话已保存，请先到网页核对，不要连续重跑。"
+              )
+
+
+          try:
+              main()
+          except CheckinError as error:
+              print("任务失败：" + str(error), file=sys.stderr)
+              sys.exit(1)
+          except Exception:
+              print(
+                  "任务失败：发生未预期异常，详细信息已隐藏。"
+                  "若已刷新但未保存，可能需要重新配置会话。",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          PY
