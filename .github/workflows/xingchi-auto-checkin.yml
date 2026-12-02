@@ -2,9 +2,8 @@ name: Xingchi Auto Check-in
 
 on:
   workflow_dispatch:
-  # 两次手动验证通过后，取消下面两行的注释以启用定时。
-  # schedule:
-  #   - cron: "17 23 * * *"
+  schedule:
+    - cron: "17 23 * * *"
 
 permissions:
   contents: read
@@ -35,7 +34,7 @@ jobs:
           printf 'RUN_CREATED_AT=%s\n' "$created_at" >> "$GITHUB_ENV"
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
