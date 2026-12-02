@@ -3,7 +3,7 @@ name: Xingchi Auto Check-in
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 23 * * *"
+    - cron: "17 18 * * *"
 
 permissions:
   contents: read
