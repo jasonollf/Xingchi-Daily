@@ -304,42 +304,6 @@ Xingchi-Daily/
 
 本项目用于个人学习与个人自动化。星驰 AI 的活动规则、接口、奖励、风控策略和账号资格由服务方决定。使用前请确认对应服务条款，并自行承担接口变化、账号限制和网络环境带来的风险。
 
----
-
-## ☕ 支持与投喂
-
-脚本完全免费，赞赏纯自愿，不影响任何功能，也不影响 Issue 响应。
-
-<p align="center">
-  <img src="assets/donate-wechat.png" width="260" alt="微信赞赏码" />
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="assets/donate-alipay.jpg" width="260" alt="支付宝收款码" />
-</p>
-<p align="center"><sub>💚 微信支付（左） &nbsp;|&nbsp; 💙 支付宝（右，支持信用卡 / 花呗）</sub></p>
-
-> 收款码仅用于向作者自愿赞赏。任何第三方以代下载、代部署、内部资源或会员群为由收费，均与作者无关。
-
----
-
-## 💬 反馈与贡献
-
-- 提交 [Issue](https://github.com/L0NE-6/Xingchi-Daily/issues) 时附运行日志、脱敏后的错误字段和复现步骤。
-- 发起 [Pull Request](https://github.com/L0NE-6/Xingchi-Daily/pulls) 时保持单文件运行、离线测试和凭据脱敏约束。
-- 不要在任何 Issue、PR、截图或日志中粘贴真实 Token、Cookie、密码、UID、手机号或邮箱。
-
----
-
-<a id="star-trail"></a>
-## ✦ Star History / 星轨
-
-<a href="https://star-history.com/#L0NE-6/Xingchi-Daily&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=L0NE-6/Xingchi-Daily&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=L0NE-6/Xingchi-Daily&type=Date" />
-    <img alt="Xingchi-Daily Star History" src="https://api.star-history.com/svg?repos=L0NE-6/Xingchi-Daily&type=Date" />
-  </picture>
-</a>
-
 <div align="center">
   <sub>L0NE-6 · DAILY SIGNAL &nbsp;|&nbsp; 点个 <b>Star</b>，让下一轮自动化有迹可循</sub>
 </div>
