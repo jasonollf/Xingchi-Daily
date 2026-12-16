@@ -1,0 +1,219 @@
+name: OmniAI One-Time Refresh Diagnostic
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: omniai-session
+  cancel-in-progress: false
+
+jobs:
+  diagnose-refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Reject reused runs and read creation time
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_RUN_ATTEMPT" != "1" ]; then
+            printf '%s\n' '请使用 Run workflow 新建运行，不要使用 Re-run jobs 重跑旧记录。'
+            exit 1
+          fi
+          created_at=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq '.created_at')
+          printf 'RUN_CREATED_AT=%s\n' "$created_at" >> "$GITHUB_ENV"
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: One refresh attempt, no check-in
+        env:
+          OMNIAI_SESSION: ${{ secrets.OMNIAI_SESSION }}
+          GH_TOKEN: ${{ secrets.SESSION_UPDATE_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from datetime import datetime, timezone
+          from email.utils import parsedate_to_datetime
+          from urllib.error import HTTPError, URLError
+          from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+          ORIGIN = "https://sub.omniai.cc"
+          REFRESH = "/api/v1/auth/refresh"
+          SECRET = "OMNIAI_SESSION"
+
+          class DiagnosticError(Exception):
+              pass
+
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          opener = build_opener(NoRedirect)
+
+          def emit_failure(status, kind, category, reason, cf_ray, date_header):
+              # 仅接受 Cloudflare 标识的固定格式；服务端时间解析后重新格式化。
+              if not re.fullmatch(r"[0-9a-fA-F]{16,32}(?:-[A-Z0-9]{2,10})?", cf_ray):
+                  cf_ray = ""
+              try:
+                  date_header = parsedate_to_datetime(date_header).astimezone(timezone.utc).isoformat()
+              except (ValueError, TypeError, OverflowError, AttributeError):
+                  date_header = ""
+              now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+              print(f"诊断结果：HTTP {status}；响应类型={kind}；分类={category}；线索={reason}；UTC时间={now}；", flush=True)
+              if cf_ray:
+                  print(f"Cloudflare Ray ID={cf_ray}", flush=True)
+              else:
+                  print("Cloudflare Ray ID=响应未提供", flush=True)
+              if date_header:
+                  print(f"服务端Date={date_header}", flush=True)
+
+          def classify(status, content_type, headers, raw):
+              kind = "JSON" if "json" in content_type.lower() else "HTML" if "html" in content_type.lower() else "其他或未知"
+              try:
+                  obj = json.loads(raw.decode("utf-8")) if len(raw) <= 16384 else None
+              except (ValueError, UnicodeError):
+                  obj = None
+              fields = {}
+              if isinstance(obj, dict):
+                  for key in ("code", "error", "reason", "message", "detail"):
+                      value = obj.get(key)
+                      if isinstance(value, str) and len(value) <= 500:
+                          fields[key] = value
+                      elif type(value) is int and abs(value) <= 1_000_000:
+                          fields[key] = value
+              joined = " ".join(str(v) for v in fields.values()).lower()
+              if headers.get("cf-mitigated", "").lower() == "challenge":
+                  return kind, "防护验证", "响应包含cf-mitigated=challenge"
+              rules = [
+                  ("防护验证", ("challenge", "captcha", "turnstile", "verify you are human", "人机验证", "验证码")),
+                  ("地区/IP/网络限制", ("geo_block", "geo-block", "region", "country", "ip address", "ip blocked", "ip_block", "location not allowed", "地区", "地域", "国家", "ip限制", "ip 限制", "ip封禁")),
+                  ("刷新会话被拒绝", ("refresh token", "refresh_token", "invalid_refresh", "invalid token", "token expired", "session expired", "revoked", "令牌", "会话过期", "会话失效")),
+                  ("来源/权限限制", ("origin", "referer", "forbidden", "not allowed", "permission", "access denied", "权限", "禁止访问", "来源")),
+              ]
+              for category, words in rules:
+                  if any(word in joined for word in words):
+                      safe_fields = ",".join(sorted(fields)) or "无结构化字段"
+                      safe_code = fields.get("code")
+                      code_summary = str(safe_code) if type(safe_code) is int else "非整数或未提供"
+                      return kind, category, f"结构化字段={safe_fields}；整数code={code_summary}（关键词仅为线索）"
+              safe_fields = ",".join(sorted(fields)) or "无结构化字段"
+              safe_code = fields.get("code")
+              code_summary = str(safe_code) if type(safe_code) is int else "非整数或未提供"
+              return kind, "未识别（需站点管理员查日志）", f"结构化字段={safe_fields}；整数code={code_summary}"
+
+          def gh(args, value=None):
+              try:
+                  return subprocess.run(["gh", *args], input=value, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=40, check=False)
+              except (OSError, subprocess.TimeoutExpired):
+                  raise DiagnosticError("GitHub 操作失败或超时；未输出敏感信息。") from None
+
+          def preflight():
+              repository = os.environ["REPOSITORY"]
+              result = gh(["api", f"repos/{repository}/actions/secrets/{SECRET}", "--jq", ".updated_at"])
+              if result.returncode != 0:
+                  raise DiagnosticError("无法读取 OMNIAI_SESSION 元数据；检查 Secret 和 SESSION_UPDATE_TOKEN 权限；尚未发送刷新请求。")
+              try:
+                  updated = datetime.fromisoformat(result.stdout.strip().replace("Z", "+00:00"))
+                  created = datetime.fromisoformat(os.environ["RUN_CREATED_AT"].replace("Z", "+00:00"))
+                  if updated.tzinfo is None or created.tzinfo is None or updated >= created:
+                      raise ValueError
+              except (ValueError, TypeError, KeyError):
+                  raise DiagnosticError("Secret 时间无法确认早于本次运行；为避免使用旧快照，未发送刷新请求。") from None
+
+          def main():
+              if not os.environ.get("GH_TOKEN"):
+                  raise DiagnosticError("缺少 SESSION_UPDATE_TOKEN；尚未发送刷新请求。")
+              try:
+                  session = json.loads(os.environ.get(SECRET, ""))
+              except ValueError:
+                  raise DiagnosticError("OMNIAI_SESSION 缺失或不是有效 JSON；尚未发送刷新请求。") from None
+              refresh = session.get("refresh_token") if isinstance(session, dict) else None
+              if not isinstance(refresh, str) or not refresh.strip():
+                  raise DiagnosticError("OMNIAI_SESSION 缺少 refresh_token；尚未发送刷新请求。")
+              preflight()
+              print("将只发送一次刷新请求；不会查询签到或提交签到。", flush=True)
+              req = Request(
+                  ORIGIN + REFRESH,
+                  data=json.dumps({"refresh_token": refresh}).encode("utf-8"),
+                  headers={
+                      "Accept": "application/json",
+                      "Content-Type": "application/json",
+                      "User-Agent": "OmniAI-Auto-Checkin/1.0",
+                      "Cache-Control": "no-store",
+                      "Origin": ORIGIN,
+                      "Referer": ORIGIN + "/",
+                      "Accept-Language": "zh-CN,zh;q=0.9",
+                  },
+                  method="POST",
+              )
+              try:
+                  with opener.open(req, timeout=25) as response:
+                      status = response.status
+                      headers = response.headers
+                      raw = response.read(16385)
+              except HTTPError as error:
+                  headers = error.headers
+                  raw = error.read(16385)
+                  status = error.code
+              except (URLError, TimeoutError, OSError):
+                  raise DiagnosticError("刷新请求遇到网络错误；结果不确定，未自动重试，也未签到。") from None
+
+              cf_ray = headers.get("cf-ray", "")
+              date_header = headers.get("date", "")
+              if status < 200 or status >= 300:
+                  content_type = headers.get("content-type", "")
+                  kind, category, reason = classify(status, content_type, headers, raw)
+                  emit_failure(status, kind, category, reason, cf_ray, date_header)
+                  print("原始响应、令牌、Cookie及完整请求头均未输出。诊断到此停止；不要重跑。", flush=True)
+                  sys.exit(2)
+
+              try:
+                  result = json.loads(raw.decode("utf-8"))
+              except (ValueError, UnicodeError):
+                  raise DiagnosticError("HTTP 成功但响应不是有效 JSON；未保存会话、未签到。") from None
+              data = result.get("data") if isinstance(result, dict) else None
+              access = data.get("access_token") if isinstance(data, dict) else None
+              new_refresh = data.get("refresh_token") if isinstance(data, dict) else None
+              if not (len(raw) <= 16384 and isinstance(result, dict) and result.get("code") == 0 and isinstance(access, str) and access.strip() and isinstance(new_refresh, str) and new_refresh.strip()):
+                  code = result.get("code") if isinstance(result, dict) else None
+                  if type(code) is int:
+                      print(f"HTTP {status}，但未取得完整令牌；整数code={code}。未保存、未签到。", flush=True)
+                  else:
+                      print(f"HTTP {status}，但响应结构非预期；响应类型=JSON。未保存、未签到。", flush=True)
+                  sys.exit(2)
+
+              print("刷新成功；立即保存新会话到 OMNIAI_SESSION。", flush=True)
+              for token in (access, new_refresh):
+                  escaped = token.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+                  print("::add-mask::" + escaped, flush=True)
+              session_json = json.dumps({"access_token": access, "refresh_token": new_refresh}, separators=(",", ":"))
+              saved = gh(["secret", "set", SECRET, "--repo", os.environ["REPOSITORY"]], session_json)
+              if saved.returncode != 0:
+                  raise DiagnosticError("刷新已成功，但保存新会话失败；不要重跑，以免旧刷新令牌已轮换。请修复 PAT 权限后重新登录并配置会话。")
+              print("诊断结果：刷新与保存成功；此工作流没有执行签到。", flush=True)
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except DiagnosticError as error:
+                  print("诊断停止：" + str(error), file=sys.stderr)
+                  sys.exit(1)
+              except Exception:
+                  print("诊断停止：发生未预期异常；敏感细节已隐藏。", file=sys.stderr)
+                  sys.exit(1)
+          PY
