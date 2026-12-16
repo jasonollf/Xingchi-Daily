@@ -8,9 +8,9 @@ on:
         type: boolean
         required: true
         default: true
-  # 手动测试通过后，取消下面两行的注释；北京时间每天约 02:17。
+  # 手动测试通过后，取消下面两行的注释；北京时间每天约 07:37。
   # schedule:
-  #   - cron: "17 18 * * *"
+  #   - cron: "37 23 * * *"
 
 permissions:
   contents: read
@@ -107,8 +107,28 @@ jobs:
               except HTTPError as error:
                   if error.headers.get("cf-mitigated", "").lower() == "challenge":
                       raise CheckinError("遇到 Cloudflare 验证，未输出响应正文。") from None
+                  # 仅输出固定分类和整数错误码，不打印响应正文、任意服务端文本或请求头。
+                  content_type = error.headers.get("content-type", "").lower()
+                  response_kind = (
+                      "JSON" if "json" in content_type
+                      else "HTML" if "html" in content_type else "其他或未知"
+                  )
+                  via_cloudflare = "是" if error.headers.get("cf-ray") else "未检测到"
+                  try:
+                      error_body = error.read(16385)
+                  except (OSError, TimeoutError):
+                      error_body = b""
+                  try:
+                      error_json = json.loads(error_body.decode("utf-8")) if len(error_body) <= 16384 else None
+                  except (ValueError, UnicodeError):
+                      error_json = None
+                  server_code = error_json.get("code") if isinstance(error_json, dict) else None
+                  safe_code = str(server_code) if type(server_code) is int and abs(server_code) <= 1_000_000 else "未提供可显示的整数码"
                   raise CheckinError(
-                      f"{method} {path} 被拒绝：HTTP {error.code}。"
+                      f"{method} {path} 被拒绝：HTTP {error.code}；"
+                      f"响应类型={response_kind}；服务端code={safe_code}；"
+                      f"经过Cloudflare={via_cloudflare}。"
+                      "仅凭这些信息不能确定是会话失效还是访问策略拦截；未输出正文。"
                   ) from None
               except (URLError, TimeoutError, OSError):
                   raise CheckinError(
